@@ -1,0 +1,156 @@
+name: CI/CD
+
+on:
+  pull_request:
+    branches: [dev, staging, main]
+  push:
+    branches: [staging, main]
+  schedule:
+    # 16:00 in Vietnam. GitHub cron uses UTC.
+    - cron: '0 9 * * *'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to deploy
+        type: choice
+        options: [dev, staging, production]
+        default: dev
+
+permissions:
+  contents: read
+
+env:
+  EC2_HOST: ${{ vars.EC2_HOST }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      environment: ${{ steps.plan.outputs.environment }}
+      port: ${{ steps.plan.outputs.port }}
+      ref: ${{ steps.plan.outputs.ref }}
+      run: ${{ steps.plan.outputs.run }}
+    steps:
+      - name: Choose the environment
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SELECTED: ${{ inputs.environment }}
+        run: |
+          case "$GITHUB_EVENT_NAME:$GITHUB_REF_NAME" in
+            workflow_dispatch:*) environment=$SELECTED ;;
+            push:main) environment=production ;;
+            push:staging) environment=staging ;;
+            *) environment=dev ;;
+          esac
+
+          # Each environment has its own branch, and its own port in deploy/nginx.conf
+          case "$environment" in
+            dev) branch=dev port=8081 ;;
+            staging) branch=staging port=8082 ;;
+            production) branch=main port=8080 ;;
+          esac
+
+          # Manual and scheduled runs start on main, so ask for the right branch.
+          # An empty ref means the commit that triggered the run.
+          case "$GITHUB_EVENT_NAME" in
+            workflow_dispatch | schedule) ref=$branch ;;
+            *) ref= ;;
+          esac
+
+          # Skip the daily run when dev already runs its latest commit
+          run=true
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            latest=$(gh api "repos/$GITHUB_REPOSITORY/commits/$branch" --jq .sha)
+            deployed=$(curl -sf --max-time 10 "http://$EC2_HOST:$port/commit.txt" || true)
+            if [ "$latest" = "$deployed" ]; then run=false; fi
+          fi
+
+          printf '%s\n' "environment=$environment" "port=$port" "ref=$ref" "run=$run" | tee -a "$GITHUB_OUTPUT"
+
+  ci:
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: demo
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+
+      - name: Check the source branch
+        if: github.event_name == 'pull_request'
+        env:
+          FROM: ${{ github.head_ref }}
+          TO: ${{ github.base_ref }}
+        run: |
+          case "$FROM:$TO" in
+            *:dev | dev:staging | main:staging | staging:main | hotfix/*:main) ;;
+            *)
+              echo "::error::$FROM cannot go straight to $TO. Use feature -> dev -> staging -> main, or hotfix/* -> main."
+              exit 1
+              ;;
+          esac
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.x
+          cache: npm
+          cache-dependency-path: demo/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      - name: Build
+        env:
+          APP_ENV: ${{ needs.plan.outputs.environment }}
+        run: |
+          commit=$(git rev-parse HEAD)
+          VITE_APP_ENV="$APP_ENV" VITE_APP_VERSION="$commit" npm run build
+          echo "$commit" > dist/commit.txt
+
+      # Hand the tested build over to the deploy job
+      - uses: actions/upload-artifact@v7
+        with:
+          name: web
+          path: demo/dist
+
+  deploy:
+    needs: [plan, ci]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ needs.plan.outputs.environment }}
+      url: http://${{ vars.EC2_HOST }}:${{ needs.plan.outputs.port }}/
+    env:
+      APP_ENV: ${{ needs.plan.outputs.environment }}
+      APP_PORT: ${{ needs.plan.outputs.port }}
+    concurrency:
+      group: deploy-${{ needs.plan.outputs.environment }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: web
+          path: dist
+
+      - name: Set up SSH
+        env:
+          SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
+        run: |
+          : "${EC2_HOST:?Add the EC2_HOST variable}" "${SSH_KEY:?Add the EC2_SSH_KEY secret}" "${KNOWN_HOSTS:?Add the EC2_KNOWN_HOSTS secret}"
+          umask 077
+          mkdir -p ~/.ssh
+          echo "$SSH_KEY" > ~/.ssh/deploy_key
+          echo "$KNOWN_HOSTS" >> ~/.ssh/known_hosts
+
+      - name: Copy the build to the server
+        run: rsync -az --delete -e "ssh -i ~/.ssh/deploy_key" dist/ "deploy@$EC2_HOST:/var/www/demo/$APP_ENV/"
+
+      - name: Check that the new version is live
+        run: |
+          live=$(curl -sf --max-time 10 --retry 3 "http://$EC2_HOST:$APP_PORT/commit.txt")
+          echo "Live: $live"
+          test "$live" = "$(cat dist/commit.txt)"
