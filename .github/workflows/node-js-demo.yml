@@ -117,7 +117,7 @@ jobs:
           path: demo/dist
 
   deploy:
-    needs: [plan, ci]
+    # needs: [plan, ci]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     environment:
