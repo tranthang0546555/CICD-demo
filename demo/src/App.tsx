@@ -15,7 +15,7 @@ function App() {
     ...product,
     quantity: quantities[product.name] ?? 0,
   }))
-  const subtotal = getSubtotal(items)
+  const subtotal = ggetSubtotal(items)
   const shippingFee = getShippingFee(subtotal)
 
   function changeQuantity(name: string, change: number) {
