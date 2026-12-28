@@ -28,7 +28,7 @@ function App() {
   return (
     <main>
       <p className={`environment ${environment}`}>{environment}</p>
-      <h1>Winn's Shop</h1>
+      <h1>Shop</h1>
 
       <ul className="products">
         {items.map((item) => (
